@@ -15,6 +15,8 @@ runs=${RUNS:-3}
 alloyc=${ALLOYC:-alloyc}
 cc=${CC:-clang}
 
+cmp "$here/alloy_1brc.alloy" "$here/../main.alloy" || { echo "bench/alloy_1brc.alloy differs from ../main.alloy; copy it over" >&2; exit 1; }
+
 echo "== build =="
 "$alloyc" build -O3 -o "$out/gen_1brc" "$here/../gen"
 "$alloyc" build -O3 -o "$out/alloy_1brc" "$here"
