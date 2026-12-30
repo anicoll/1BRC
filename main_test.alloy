@@ -1,0 +1,218 @@
+package main
+
+import (
+	"os"
+	"testing"
+)
+
+func testWrite(t mut testing.T, path string, content string) {
+	if Err(e) := os.WriteFile(path, []byte(content)) {
+		_ = e
+		t.Fatal("WriteFile failed")
+	}
+}
+
+func testAddRow(tb mut Table, buf []byte, a int, b int, v int) {
+	tb.add(buf, a, b, v, load64s(buf, a), load64s(buf, b-8))
+}
+
+func testParse(t mut testing.T, path string, start int, length int) Table {
+	size := 0
+	info := os.Stat(path)
+	match info {
+		Ok(fi) => size = fi.Size,
+		Err(e) => t.Fatal("Stat failed"),
+	}
+	_ = size
+	match processChunk(Chunk{path: path.clone(), start: start, length: length}, size) {
+		Ok(tb) => return tb,
+		Err(e) => t.Fatal("processChunk failed"),
+	}
+	return newTable(16)
+}
+
+func testStats(tb Table, name string) (int, int, int, int, bool) {
+	for i := 0; i < len(tb.entries); i++ {
+		if tb.entries[i].name == name {
+			e := tb.entries[i]
+			return e.min, e.max, e.sum, e.n, true
+		}
+	}
+	return 0, 0, 0, 0, false
+}
+
+func testWant(t mut testing.T, tb Table, name string, min int, max int, sum int, n int) {
+	gotMin, gotMax, gotSum, gotN, found := testStats(tb, name)
+	if !found {
+		t.Fatal("missing station " + name)
+	}
+	if gotMin != min || gotMax != max || gotSum != sum || gotN != n {
+		t.Fatal("wrong stats for " + name)
+	}
+}
+
+// Uses: stdio, process
+func TestLoad64s(t mut testing.T) {
+	buf := []byte("12345678")
+	if load64s(buf, 0) != uint64(4050765991979987505) {
+		t.Fatal("load64s at 0")
+	}
+	buf2 := []byte("0123456789")
+	if load64s(buf2, 2) != uint64(4123106164818064178) {
+		t.Fatal("load64s at 2")
+	}
+}
+
+// Uses: stdio, process
+func TestByteIdxAndCtz64(t mut testing.T) {
+	for pos := 0; pos < 8; pos++ {
+		has := uint64(0x80) << uint(8*pos)
+		if byteIdx(has) != pos {
+			t.Fatal("byteIdx single flag")
+		}
+		if ctz64(has) != 8*pos+7 {
+			t.Fatal("ctz64 single flag")
+		}
+	}
+	two := (uint64(0x80) << 16) | (uint64(0x80) << 40)
+	if byteIdx(two) != 2 {
+		t.Fatal("byteIdx lowest flag wins")
+	}
+	if byteIdx(0) != 0 || ctz64(0) != 0 {
+		t.Fatal("zero maps to 0 by design")
+	}
+	if ctz64(1) != 0 || ctz64(0x10000) != 16 {
+		t.Fatal("ctz64 plain values")
+	}
+}
+
+// Uses: stdio, process
+func TestHashWords(t mut testing.T) {
+	if hashWords(0, 0, 0) != 0 {
+		t.Fatal("hash of zero is zero")
+	}
+	a := hashWords(12345, 6789, 4)
+	if a != hashWords(12345, 6789, 4) {
+		t.Fatal("hash is deterministic")
+	}
+	if a == hashWords(12345, 6790, 4) {
+		t.Fatal("hash depends on w1")
+	}
+}
+
+// Uses: stdio, process
+func TestTableAddDistinctLongNames(t mut testing.T) {
+	buf := []byte("12345678AAAAAAAA90;1.0\n12345678BBBBBBBB90;2.0\n12345678AAAAAAAA90;3.0\n")
+	tb := newTable(2048)
+	testAddRow(tb, buf, 0, 18, 10)
+	testAddRow(tb, buf, 23, 41, 20)
+	testAddRow(tb, buf, 46, 64, 30)
+	if tb.used != 2 {
+		t.Fatal("names differing in the middle stay distinct")
+	}
+	testWant(t, tb, "12345678AAAAAAAA90", 10, 30, 40, 2)
+	testWant(t, tb, "12345678BBBBBBBB90", 20, 20, 20, 1)
+}
+
+// Uses: files, stdio, process
+func TestProcessChunkBasic(t mut testing.T) {
+	path := "testdata_basic.txt"
+	testWrite(t, path, "Oslo;1.0\nOslo;-2.5\nBergen;10.0\n")
+	tb := testParse(t, path, 0, 1000)
+	testWant(t, tb, "Oslo", -25, 10, -15, 2)
+	testWant(t, tb, "Bergen", 100, 100, 100, 1)
+}
+
+// Uses: files, stdio, process
+func TestProcessChunkTempRanges(t mut testing.T) {
+	path := "testdata_temps.txt"
+	testWrite(t, path, "T;99.9\nT;-99.9\nT;100.0\nT;-100.0\nT;0.0\nT;-0.0\nT;123.4\n")
+	tb := testParse(t, path, 0, 1000)
+	testWant(t, tb, "T", -1000, 1234, 1234, 7)
+}
+
+// Uses: files, stdio, process
+func TestProcessChunkNameLengths(t mut testing.T) {
+	path := "testdata_namelen.txt"
+	testWrite(t, path, "A;1.0\nABCDEFG;1.0\nABCDEFGH;1.0\nABCDEFGHI;1.0\nABCDEFGHIJKLMNOP;1.0\nABCDEFGHIJKLMNOPQ;1.0\nLas Palmas de Gran Canaria;1.0\n123456789012345678901234567890123;1.0\n")
+	tb := testParse(t, path, 0, 1000)
+	if tb.used != 8 {
+		t.Fatal("eight distinct names")
+	}
+	testWant(t, tb, "A", 10, 10, 10, 1)
+	testWant(t, tb, "ABCDEFGHIJKLMNOPQ", 10, 10, 10, 1)
+	testWant(t, tb, "Las Palmas de Gran Canaria", 10, 10, 10, 1)
+	testWant(t, tb, "123456789012345678901234567890123", 10, 10, 10, 1)
+}
+
+// Uses: files, stdio, process
+func TestProcessChunkNoTrailingNewline(t mut testing.T) {
+	path := "testdata_nonl.txt"
+	testWrite(t, path, "Oslo;1.0\nBergen;2.0")
+	tb := testParse(t, path, 0, 1000)
+	testWant(t, tb, "Oslo", 10, 10, 10, 1)
+	testWant(t, tb, "Bergen", 20, 20, 20, 1)
+}
+
+// Uses: files, stdio, process
+func TestProcessChunkEmpty(t mut testing.T) {
+	path := "testdata_empty.txt"
+	testWrite(t, path, "")
+	tb := testParse(t, path, 0, 0)
+	if tb.used != 0 {
+		t.Fatal("empty file gives an empty table")
+	}
+}
+
+// Uses: files, stdio, process
+func TestProcessChunkSplitMerge(t mut testing.T) {
+	path := "testdata_split.txt"
+	content := "Oslo;1.0\nBergen;-2.5\nOslo;3.0\n"
+	testWrite(t, path, content)
+	whole := testParse(t, path, 0, len(content))
+	splitAt := 12
+	left := testParse(t, path, 0, splitAt)
+	right := testParse(t, path, splitAt, len(content)-splitAt)
+	left.merge(right)
+	for i := 0; i < len(whole.entries); i++ {
+		nm := whole.entries[i].name
+		testWant(t, left, nm, whole.entries[i].min, whole.entries[i].max, whole.entries[i].sum, whole.entries[i].n)
+	}
+	if left.used != whole.used {
+		t.Fatal("split parse merges to the whole parse")
+	}
+}
+
+// Uses: files, stdio, process
+func TestProcessChunkLongLineExtend(t mut testing.T) {
+	longName := ""
+	for i := 0; i < 13000; i++ {
+		longName += "a"
+	}
+	content := longName + ";1.0\n"
+	for i := 0; i < 2000; i++ {
+		content += "B;2.0\n"
+	}
+	path := "testdata_longline.txt"
+	testWrite(t, path, content)
+	splitAt := 4096
+	left := testParse(t, path, 0, splitAt)
+	right := testParse(t, path, splitAt, len(content)-splitAt)
+	left.merge(right)
+	testWant(t, left, longName, 10, 10, 10, 1)
+	testWant(t, left, "B", 20, 20, 40000, 2000)
+}
+
+// Uses: stdio, process
+func TestFormatting(t mut testing.T) {
+	if t10(0) != "0.0" || t10(-5) != "-0.5" || t10(-123) != "-12.3" || t10(1000) != "100.0" {
+		t.Fatal("t10 format")
+	}
+	if floorDiv(3, 2) != 1 || floorDiv(-3, 2) != -2 || floorDiv(-28, 4) != -7 {
+		t.Fatal("floorDiv rounds toward negative infinity")
+	}
+	meanNeg := floorDiv(2*(-15)+2, 2*2)
+	if meanNeg != -7 {
+		t.Fatal("mean of -15 over 2 rounds ties toward positive infinity")
+	}
+}
