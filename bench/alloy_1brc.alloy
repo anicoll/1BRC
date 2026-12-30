@@ -7,12 +7,14 @@
 //
 // The file is cut into 8 MiB chunks. One task per CPU pulls chunks from a
 // channel, reads its chunk with pread, and parses it into a private hash
-// table keyed on the station bytes in the buffer: no string is built for a
-// lookup. Temperatures are parsed as integer tenths, so the sums are exact
-// and the final table is merged on one task. A chunk owns every line that
-// starts inside it; its last line is read past the chunk end, and the next
-// chunk skips the tail of that line. The mean is rounded to one decimal
-// with ties toward positive infinity, as the challenge requires.
+// table: each entry holds the station's first and last eight bytes, so a
+// lookup compares two words and builds no string. The ';' scan and the
+// temperature parse run on loaded words. Temperatures are integer tenths,
+// so the sums are exact and the final table is merged on one task. A chunk
+// owns every line that starts inside it; its last line is read past the
+// chunk end, and the next chunk skips the tail of that line. The mean is
+// rounded to one decimal with ties toward positive infinity, as the
+// challenge requires.
 package main
 
 import (
@@ -23,19 +25,20 @@ import (
 
 const chunkSize = 1 << 23 // 8 MiB
 
-type Agg struct {
-	min int
-	max int
-	sum int
-	n   int
+type Entry struct {
+	w0   uint64
+	w1   uint64
+	name string
+	min  int
+	max  int
+	sum  int
+	n    int
 }
 
 type Table struct {
-	names  []string
-	hashes []uint64
-	aggs   []Agg
-	used   int
-	mask   int
+	entries []Entry
+	used    int
+	mask    int
 }
 
 type Chunk struct {
@@ -50,33 +53,56 @@ type Report struct {
 
 func newTable(capacity int) Table {
 	return Table{
-		names:  make([]string, capacity),
-		hashes: make([]uint64, capacity),
-		aggs:   make([]Agg, capacity),
-		mask:   capacity - 1,
+		entries: make([]Entry, capacity),
+		mask:    capacity - 1,
 	}
 }
 
-// load64 reads eight bytes little-endian; LLVM folds this into one load.
-func load64(buf []byte, i int) uint64 {
-	return uint64(buf[i]) | uint64(buf[i+1])<<8 | uint64(buf[i+2])<<16 |
-		uint64(buf[i+3])<<24 | uint64(buf[i+4])<<32 | uint64(buf[i+5])<<40 |
-		uint64(buf[i+6])<<48 | uint64(buf[i+7])<<56
+// load64s reads eight bytes little-endian via a slice, which the compiler
+// folds into one bounds check and one unaligned load.
+func load64s(buf []byte, i int) uint64 {
+	s := buf[i : i+8]
+	return uint64(s[0]) | uint64(s[1])<<8 | uint64(s[2])<<16 |
+		uint64(s[3])<<24 | uint64(s[4])<<32 | uint64(s[5])<<40 |
+		uint64(s[6])<<48 | uint64(s[7])<<56
 }
 
-func hashBytes(buf []byte, a, b int) uint64 {
-	h := uint64(14695981039346656037) ^ uint64(b-a)*1099511628211
-	i := a
-	for i+8 <= b {
-		h ^= load64(buf, i)
-		h *= 1099511628211
-		i += 8
-	}
-	for i < b {
-		h ^= uint64(buf[i])
-		h *= 1099511628211
-		i++
-	}
+const __tzTab = [64]uint8{
+	0, 1, 59, 2, 60, 40, 54, 3, 61, 32, 49, 41, 55, 19, 35, 4,
+	62, 52, 30, 33, 50, 12, 14, 42, 56, 16, 27, 20, 36, 23, 44, 5,
+	63, 58, 39, 53, 31, 48, 18, 34, 51, 29, 11, 13, 15, 26, 22, 43,
+	57, 38, 47, 17, 28, 10, 25, 21, 37, 46, 9, 24, 45, 8, 7, 6,
+}
+
+// byteIdx is the index of the lowest byte flagged in a SWAR has-zero word:
+// the first byte equal to the searched byte.
+func byteIdx(has uint64) int {
+	b := has &^ (has - 1)
+	return int(__tzTab[int((b*0x03f566ED27179461)>>58)]) >> 3
+}
+
+// neBad is 1 when x is nonzero, for x a byte-sized value.
+func neBad(x uint64) uint64 {
+	return (uint64(0) - x) >> 63
+}
+
+// digitBad is 1 when byte b is not an ASCII digit.
+func digitBad(b uint64) uint64 {
+	return (uint64(9) - uint64(uint8(b-0x30))) >> 63
+}
+
+// ctz64 is the index of the lowest set bit: byteIdx without the >>3, for
+// masks whose set bits are not byte-aligned. Zero maps to 0; callers
+// reject that before use.
+func ctz64(x uint64) int {
+	b := x &^ (x - 1)
+	return int(__tzTab[int((b*0x03f566ED27179461)>>58)])
+}
+
+func hashWords(w0, w1 uint64, n int) uint64 {
+	h := (w0 * 11400714819323198485) ^ (w1 * 13787848793156543929) ^ uint64(n)
+	h ^= h >> 29
+	h ^= h >> 15
 	return h
 }
 
@@ -93,93 +119,106 @@ func nameEq(s string, buf []byte, a, b int) bool {
 }
 
 func (t mut Table) grow() {
-	capacity := len(t.names) * 2
+	capacity := len(t.entries) * 2
 	mask := capacity - 1
-	newNames := make([]string, capacity)
-	newHashes := make([]uint64, capacity)
-	newAggs := make([]Agg, capacity)
-	for k := 0; k < len(t.names); k++ {
-		if len(t.names[k]) == 0 {
+	newEntries := make([]Entry, capacity)
+	for k := 0; k < len(t.entries); k++ {
+		if len(t.entries[k].name) == 0 {
 			continue
 		}
-		i := int(t.hashes[k] & uint64(mask))
-		for len(newNames[i]) != 0 {
+		h := hashWords(t.entries[k].w0, t.entries[k].w1, len(t.entries[k].name))
+		i := int(h & uint64(mask))
+		for len(newEntries[i].name) != 0 {
 			i = (i + 1) & mask
 		}
-		newNames[i] = t.names[k].clone()
-		newHashes[i] = t.hashes[k]
-		newAggs[i] = t.aggs[k]
+		newEntries[i] = Entry{
+			w0:   t.entries[k].w0,
+			w1:   t.entries[k].w1,
+			name: t.entries[k].name.clone(),
+			min:  t.entries[k].min,
+			max:  t.entries[k].max,
+			sum:  t.entries[k].sum,
+			n:    t.entries[k].n,
+		}
 	}
-	t.names = newNames
-	t.hashes = newHashes
-	t.aggs = newAggs
+	t.entries = newEntries
 	t.mask = mask
 }
 
-func (t mut Table) add(buf []byte, a, b, v int) {
-	if t.used*2 > len(t.names) {
+func (t mut Table) add(buf []byte, a, b, v int, w0, w1 uint64) {
+	n := b - a
+	h := hashWords(w0, w1, n)
+	mask := t.mask
+	i := int(h & uint64(mask))
+	for len(t.entries[i].name) != 0 {
+		if len(t.entries[i].name) == n && t.entries[i].w0 == w0 &&
+			t.entries[i].w1 == w1 && (n <= 16 || nameEq(t.entries[i].name, buf, a, b)) {
+			if v < t.entries[i].min {
+				t.entries[i].min = v
+			}
+			if v > t.entries[i].max {
+				t.entries[i].max = v
+			}
+			t.entries[i].sum += v
+			t.entries[i].n++
+			return
+		}
+		i = (i + 1) & mask
+	}
+	if t.used*2 > len(t.entries) {
 		t.grow()
-	}
-	h := hashBytes(buf, a, b)
-	i := int(h & uint64(t.mask))
-	for {
-		nm := t.names[i]
-		if len(nm) == 0 {
-			t.names[i] = string(buf[a:b])
-			t.hashes[i] = h
-			t.aggs[i] = Agg{min: v, max: v, sum: v, n: 1}
-			t.used++
-			return
+		mask = t.mask
+		i = int(h & uint64(mask))
+		for len(t.entries[i].name) != 0 {
+			i = (i + 1) & mask
 		}
-		if t.hashes[i] == h && nameEq(nm, buf, a, b) {
-			g := t.aggs[i]
-			if v < g.min {
-				g.min = v
-			}
-			if v > g.max {
-				g.max = v
-			}
-			g.sum += v
-			g.n++
-			t.aggs[i] = g
-			return
-		}
-		i = (i + 1) & t.mask
 	}
+	t.entries[i].w0 = w0
+	t.entries[i].w1 = w1
+	t.entries[i].name = string(buf[a:b])
+	t.entries[i].min = v
+	t.entries[i].max = v
+	t.entries[i].sum = v
+	t.entries[i].n = 1
+	t.used++
 }
 
 func (t mut Table) merge(o Table) {
-	for k := 0; k < len(o.names); k++ {
-		nm := o.names[k]
+	for k := 0; k < len(o.entries); k++ {
+		nm := o.entries[k].name
 		if len(nm) == 0 {
 			continue
 		}
-		if t.used*2 > len(t.names) {
+		if t.used*2 > len(t.entries) {
 			t.grow()
 		}
-		h := o.hashes[k]
+		h := hashWords(o.entries[k].w0, o.entries[k].w1, len(nm))
 		i := int(h & uint64(t.mask))
 		for {
-			cur := t.names[i]
-			if len(cur) == 0 {
-				t.names[i] = nm.clone()
-				t.hashes[i] = h
-				t.aggs[i] = o.aggs[k]
+			if len(t.entries[i].name) == 0 {
+				t.entries[i] = Entry{
+					w0:   o.entries[k].w0,
+					w1:   o.entries[k].w1,
+					name: nm.clone(),
+					min:  o.entries[k].min,
+					max:  o.entries[k].max,
+					sum:  o.entries[k].sum,
+					n:    o.entries[k].n,
+				}
 				t.used++
 				break
 			}
-			if cur == nm {
-				g := t.aggs[i]
-				oa := o.aggs[k]
-				if oa.min < g.min {
-					g.min = oa.min
+			if len(t.entries[i].name) == len(nm) && t.entries[i].w0 == o.entries[k].w0 &&
+				t.entries[i].w1 == o.entries[k].w1 &&
+				(len(nm) <= 16 || t.entries[i].name == nm) {
+				if o.entries[k].min < t.entries[i].min {
+					t.entries[i].min = o.entries[k].min
 				}
-				if oa.max > g.max {
-					g.max = oa.max
+				if o.entries[k].max > t.entries[i].max {
+					t.entries[i].max = o.entries[k].max
 				}
-				g.sum += oa.sum
-				g.n += oa.n
-				t.aggs[i] = g
+				t.entries[i].sum += o.entries[k].sum
+				t.entries[i].n += o.entries[k].n
 				break
 			}
 			i = (i + 1) & t.mask
@@ -236,54 +275,123 @@ func processChunk(c Chunk, size int) Result[Table] {
 		readPos += m
 	}
 
-	table := newTable(1024)
+	table := newTable(2048)
+	dl := len(data)
 	pos := 0
 	if c.start > 0 {
 		if data[0] == '\n' {
 			pos = 1
 		} else {
 			i := 1
-			for i < len(data) && data[i] != '\n' {
+			for i < dl && data[i] != '\n' {
 				i++
 			}
 			pos = i + 1
 		}
 	}
-	for pos < len(data) {
+	for pos < dl {
 		if readStart+pos >= chunkEnd {
 			break
 		}
 		semi := pos
-		for semi < len(data) && data[semi] != ';' {
-			semi++
+		fw := uint64(0)
+		for {
+			if semi+8 > dl {
+				for semi < dl && data[semi] != ';' {
+					semi++
+				}
+				break
+			}
+			w := load64s(data, semi)
+			if semi == pos {
+				fw = w
+			}
+			x := w ^ 0x3b3b3b3b3b3b3b3b
+			has := (x - 0x0101010101010101) & ^x & 0x8080808080808080
+			if has != 0 {
+				semi += byteIdx(has)
+				break
+			}
+			semi += 8
 		}
-		if semi >= len(data) {
+		if semi >= dl {
 			break
 		}
-		i := semi + 1
-		neg := false
-		if i < len(data) && data[i] == '-' {
-			neg = true
-			i++
+		n := semi - pos
+		w0 := uint64(0)
+		w1 := uint64(0)
+		if n < 8 {
+			if pos+8 <= dl {
+				if n > 0 {
+					w0 = fw & (^uint64(0) >> uint(64-8*n))
+				}
+			} else {
+				for i := 0; i < n; i++ {
+					w0 |= uint64(data[pos+i]) << uint(8*i)
+				}
+			}
+		} else if n == 8 {
+			w0 = fw
+		} else {
+			w0 = fw
+			w1 = load64s(data, semi-8)
 		}
+		tpos := semi + 1
 		v := 0
-		for i < len(data) && data[i] != '.' {
-			v = v*10 + int(data[i]-'0')
-			i++
+		next := 0
+		parsed := false
+		if tpos+8 <= dl {
+			nw := load64s(data, tpos)
+			decPosBits := ctz64((^nw) & 0x10101000)
+			dotByte := decPosBits >> 3
+			signedU := uint64(0) - (((^nw) >> 4) & 1)
+			shift := 28 - decPosBits
+			digits := ((nw & ^(signedU&0xFF)) << uint(shift)) & 0x0F000F0F00
+			absVal := ((digits * 0x640A0001) >> 32) & 0x3FF
+			valU := (absVal ^ signedU) - signedU
+			d := uint64(dotByte)
+			signBit := signedU >> 63
+			eq3 := uint64(1) - neBad(d^3)
+			bad := (uint64(1) - neBad(d)) | (eq3 & (uint64(1) - signBit))
+			bad |= neBad(((nw >> uint(8*(dotByte+2))) & 0xff) ^ 0x0A)
+			bad |= digitBad((nw >> uint(8*(dotByte+1))) & 0xff)
+			b0 := nw & 0xff
+			bad |= ((uint64(1) - signBit) & digitBad(b0)) | (signBit & neBad(b0^0x2D))
+			bad |= (((d - 2) >> 63) ^ 1) & digitBad((nw>>8)&0xff)
+			bad |= eq3 & digitBad((nw>>16)&0xff)
+			if bad == 0 {
+				v = int(int64(valU))
+				next = semi + dotByte + 4
+				parsed = true
+			}
 		}
-		if i+1 >= len(data) {
-			break
+		if !parsed {
+			i := tpos
+			neg := false
+			if i < dl && data[i] == '-' {
+				neg = true
+				i++
+			}
+			v = 0
+			for i < dl && data[i] != '.' {
+				v = v*10 + int(data[i]-'0')
+				i++
+			}
+			if i+1 >= dl {
+				break
+			}
+			v = v*10 + int(data[i+1]-'0')
+			i += 2
+			for i < dl && data[i] != '\n' {
+				i++
+			}
+			if neg {
+				v = -v
+			}
+			next = i + 1
 		}
-		v = v*10 + int(data[i+1]-'0')
-		i += 2
-		for i < len(data) && data[i] != '\n' {
-			i++
-		}
-		if neg {
-			v = -v
-		}
-		table.add(data, pos, semi, v)
-		pos = i + 1
+		table.add(data, pos, semi, v, w0, w1)
+		pos = next
 	}
 	return Ok(table)
 }
@@ -314,11 +422,26 @@ type Row struct {
 	agg  Agg
 }
 
+type Agg struct {
+	min int
+	max int
+	sum int
+	n   int
+}
+
 func printResult(t Table) {
 	rows := []Row{}
-	for i := 0; i < len(t.names); i++ {
-		if len(t.names[i]) > 0 {
-			rows.append(Row{name: t.names[i].clone(), agg: t.aggs[i]})
+	for i := 0; i < len(t.entries); i++ {
+		if len(t.entries[i].name) > 0 {
+			rows.append(Row{
+				name: t.entries[i].name.clone(),
+				agg:  Agg{
+					min: t.entries[i].min,
+					max: t.entries[i].max,
+					sum: t.entries[i].sum,
+					n:   t.entries[i].n,
+				},
+			})
 		}
 	}
 	rows.sort_by(func(a Row, b Row) bool {
@@ -379,7 +502,7 @@ func main() Result[void] {
 	}
 	close(results)
 
-	total := newTable(1024)
+	total := newTable(2048)
 	for r := range results {
 		match r.Outcome {
 			Ok(t) => total.merge(t),
