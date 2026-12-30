@@ -23,6 +23,9 @@ alloyc build -O3 -o create-measurements ./gen
 ./create-measurements 1000000000   # writes ./measurements.txt
 ```
 
+Optional `[out_path] [seed]` arguments follow the row count; a seed
+makes the output reproducible (the bench harness relies on that).
+
 `gen/` is a port of `dev.morling.onebrc.CreateMeasurements`: pick one of the
 413 stations uniformly at random, draw a temperature from a Gaussian with
 the station's mean and a standard deviation of 10, round to one decimal. It

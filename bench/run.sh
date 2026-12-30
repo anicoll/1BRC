@@ -16,7 +16,7 @@ alloyc=${ALLOYC:-alloyc}
 cc=${CC:-clang}
 
 echo "== build =="
-"$alloyc" build -O3 -o "$out/gen_1brc" "$here/gen"
+"$alloyc" build -O3 -o "$out/gen_1brc" "$here/../gen"
 "$alloyc" build -O3 -o "$out/alloy_1brc" "$here"
 "$cc" -O3 -march=x86-64-v3 -flto -pthread "$here/c_1brc.c" -lm -o "$out/c_1brc"
 impls="alloy_1brc c_1brc"

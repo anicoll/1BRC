@@ -10,8 +10,7 @@ and a golden output. This folder is a copy; blood's repo is untouched.
 | `alloy_1brc.alloy` | the Alloy solution (copy of `../main.alloy`; keep in sync) |
 | `c_1brc.c` | C entry, from anomalyco/blood `bench/1brc` (MIT, see below) |
 | `blood_1brc.blood` + `package.blood` | Blood entry (`brc.main`), same source, same note |
-| `gen/gen_1brc.alloy` | the Alloy generator, bench interface: `<rows> [out] [seed]` |
-| `gen/stations.alloy` | station table (copy of `../gen/stations.alloy`; keep in sync) |
+| `../gen/` (repo root) | the Alloy generator; bench builds it for the `<rows> [out] [seed]` interface |
 | `expected_10m.out` | golden output for the seeded dataset below |
 | `run.sh` | build all, generate, parity-check, time best-of-N |
 
@@ -38,7 +37,7 @@ Build commands, if you want them by hand:
 
 ```sh
 alloyc build -O3 -o out/alloy_1brc bench
-alloyc build -O3 -o out/gen_1brc bench/gen
+alloyc build -O3 -o bench/out/gen_1brc gen
 clang -O3 -march=x86-64-v3 -flto -pthread bench/c_1brc.c -lm -o out/c_1brc
 (cd bench && blood build brc.main -o out/blood_1brc)
 ```

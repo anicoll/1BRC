@@ -4,6 +4,10 @@
 //	alloyc build -O3 -o create-measurements ./gen
 //	./create-measurements 1000000000
 //
+// Optional arguments after the row count: [out_path] [seed]. The defaults
+// (./measurements.txt, unseeded) are the Java original's behaviour; a seed
+// makes the output reproducible, which the bench harness relies on.
+//
 // Each row picks one of the 413 stations uniformly at random (stations.alloy)
 // and a temperature from a Gaussian with the station's mean and a standard
 // deviation of 10, rounded to one decimal — exactly the Java generator's
@@ -98,9 +102,13 @@ func grouped(n int) string {
 func main() Result[void] {
 	start := time.Now()
 	args := os.Args()
-	if len(args) != 2 {
-		fmt.Println("Usage: create_measurements.sh <number of records to create>")
+	if len(args) < 2 || len(args) > 4 {
+		fmt.Println("Usage: create-measurements <number of records to create> [out_path] [seed]")
 		os.Exit(1)
+	}
+	outPath := "measurements.txt"
+	if len(args) > 2 {
+		outPath = args[2].clone()
 	}
 	size := 0
 	match strconv.Atoi(args[1]) {
@@ -114,7 +122,16 @@ func main() Result[void] {
 
 	stations := stationTable()
 	gen := gaussian{r: rand.NewSeeded()}
-	f := os.Create("measurements.txt")?
+	if len(args) > 3 {
+		match strconv.Atoi(args[3]) {
+			Ok(seed) => gen = gaussian{r: rand.New(uint64(seed))},
+			Err(_) => {
+				fmt.Println("Invalid value for [seed]")
+				os.Exit(1)
+			},
+		}
+	}
+	f := os.Create(outPath)?
 	out := make([]byte, 0, 1<<20)
 	for i := 0; i < size; i++ {
 		if i > 0 && i%50000000 == 0 {
