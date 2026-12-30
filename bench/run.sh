@@ -4,7 +4,8 @@
 # time each at best-of-RUNS. Linux x86_64 (uses date +%s%N and -march=x86-64-v3).
 #
 # Env: ROWS (default 10000000), SEED (12345), RUNS (3),
-#      ALLOYC (alloyc), BLOOD_BIN (blood on PATH if set), CC (clang)
+#      ALLOYC (alloyc), BLOOD_BIN (blood on PATH if set), GO_BIN (go on PATH
+#      if set), CC (clang)
 set -eu
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 out=$here/out
@@ -34,6 +35,19 @@ if [ -n "$blood_bin" ]; then
     fi
 else
     echo "blood: skipped (no blood binary; set BLOOD_BIN or put blood on PATH)"
+fi
+go_bin=${GO_BIN:-}
+if [ -z "$go_bin" ] && command -v go >/dev/null 2>&1; then
+    go_bin=go
+fi
+if [ -n "$go_bin" ]; then
+    if (cd "$here/go" && "$go_bin" build -o "$out/go_1brc" .); then
+        impls="$impls go_1brc"
+    else
+        echo "go build failed; continuing without it" >&2
+    fi
+else
+    echo "go: skipped (no go binary; set GO_BIN or put go on PATH)"
 fi
 
 echo "== generate (seeded) =="
