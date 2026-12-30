@@ -5,7 +5,7 @@
 //	./1brc [measurements.txt]
 //	./1brc ~/dev/1brc-data/measurements.txt
 //
-// The file is cut into 64 MiB chunks. One task per CPU pulls chunks from a
+// The file is cut into 8 MiB chunks. One task per CPU pulls chunks from a
 // channel, reads its chunk with pread, and parses it into a private hash
 // table keyed on the station bytes in the buffer: no string is built for a
 // lookup. Temperatures are parsed as integer tenths, so the sums are exact
@@ -21,7 +21,7 @@ import (
 	"sync"
 )
 
-const chunkSize = 1 << 26 // 64 MiB
+const chunkSize = 1 << 23 // 8 MiB
 
 type Agg struct {
 	min int
@@ -57,11 +57,25 @@ func newTable(capacity int) Table {
 	}
 }
 
+// load64 reads eight bytes little-endian; LLVM folds this into one load.
+func load64(buf []byte, i int) uint64 {
+	return uint64(buf[i]) | uint64(buf[i+1])<<8 | uint64(buf[i+2])<<16 |
+		uint64(buf[i+3])<<24 | uint64(buf[i+4])<<32 | uint64(buf[i+5])<<40 |
+		uint64(buf[i+6])<<48 | uint64(buf[i+7])<<56
+}
+
 func hashBytes(buf []byte, a, b int) uint64 {
-	h := uint64(14695981039346656037)
-	for i := a; i < b; i++ {
+	h := uint64(14695981039346656037) ^ uint64(b-a)*1099511628211
+	i := a
+	for i+8 <= b {
+		h ^= load64(buf, i)
+		h *= 1099511628211
+		i += 8
+	}
+	for i < b {
 		h ^= uint64(buf[i])
 		h *= 1099511628211
+		i++
 	}
 	return h
 }

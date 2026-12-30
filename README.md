@@ -11,6 +11,7 @@ does this repo.
 | `main.alloy` | the solution |
 | `gen/main.alloy` | the data generator |
 | `gen/stations.alloy` | the 413 stations and their mean temperatures |
+| `bench/` | Alloy vs C vs Blood on one seeded dataset, with golden output (see `bench/README.md`) |
 
 Both are built with `alloyc` from [anicoll/alloy](https://github.com/anicoll/alloy)
 and clang 18 or later.
@@ -43,7 +44,7 @@ alloyc build -O3 -o 1brc .
 ./1brc measurements.txt
 ```
 
-The file is cut into 64 MiB chunks; one task per CPU pulls chunks from a
+The file is cut into 8 MiB chunks; one task per CPU pulls chunks from a
 channel, reads its chunk with `pread`, and parses it into a private hash
 table keyed on the station bytes in the buffer — no string is built for a
 lookup, and a chunk's table only ever holds names copied on insertion.
@@ -58,35 +59,40 @@ Output is the challenge's one-line format,
 
 ## Results
 
-Best of 5 runs after one warm-up run each, end to end including process
-start, on the Java-generated 1B file (1,000,000,000 rows, 13 GB),
-2026-12-30, on the machine below. Alloy and the C reference agree
-byte-for-byte; both also match an exact-arithmetic Python oracle on a
-10M-row file.
+Two measurements, both 2026-12-30 on the machine below (Intel Core
+i5-8600, 6 cores, 31 GiB RAM, Linux x86_64, clang 23.1.5). In both, every
+implementation's output was checked byte-for-byte, and at 10M rows also
+against an exact-arithmetic Python oracle.
 
-| Implementation | Best | All five runs |
-| --- | --- | --- |
-| Alloy (this repo) | 24.1 s | 24.0–25.1 s |
-| C, dannyvankooten `7.c` | 20.4 s | 20.4–46.2 s |
-| C, dannyvankooten `analyze.c` | 4.4 s | 4.4–7.4 s — see note |
+The reproducible one is `bench/run.sh` on its seeded 10M-row dataset
+(outputs checked against `bench/expected_10m.out`), best of 3:
 
-Machine: Intel Core i5-8600 (6 cores), 31 GiB RAM, Linux x86_64, clang
-23.1.5. The 13 GB file does not fit in the page cache left over on this
-machine (about 9 GiB), so every run is partly disk-bound and the C numbers
-vary a lot between runs; treat them as cold-cache timings, not pure parse
-speed. The challenge's own protocol uses a RAM disk.
+| Implementation | Best |
+| --- | --- |
+| Alloy (this repo) | 143 ms |
+| C (`bench/c_1brc.c`, from blood) | 35 ms |
+| Blood (`bench/blood_1brc.blood`) | 28 ms |
 
-Note on `analyze.c`: it is the fastest C version (mmap, no copies), but on
-this machine it exits 1 and prints corrupted output — a phantom duplicate
-station entry at 10M rows, nothing at 1B rows — so its time is shown for
-scale only and its output was not used. `7.c`, the previous iteration of
-the same program, is stable and correct; that is the comparison above.
-With a fully cached file the gap between the Alloy version and `analyze.c`
-would be the honest parse-speed gap, roughly 5x on this evidence.
+The full 13 GB file does not fit in the page cache left over on this
+machine (about 9 GiB), so 1B timings are partly disk-bound; a
+`ROWS=1000000000` bench run takes well over ten minutes end to end
+mostly re-reading from disk, and is not recorded here. On the
+Java-generated 1B file (1,000,000,000 rows), direct runs gave: Alloy
+optimized (8 MiB chunks, word-at-a-time hash) 18.2 s best
+(29.1 / 23.8 / 18.2 / 21.0 s across the four timed runs whose times were
+recorded; a fifth run's output matched the C reference byte-for-byte),
+dannyvankooten `7.c` 20.4 s best (20.4-46.2 s), and his `analyze.c`
+4.4 s — with corrupted output on this machine (exit 1; a phantom
+duplicate station entry at 10M rows, nothing at 1B), so its time is
+scale only. Treat all 1B numbers as cold-cache timings, not pure parse
+speed; the challenge's own protocol uses a RAM disk. The 10M bench
+table above is the honest parse-speed gap on this machine: the mmap
+entries (C and Blood) are roughly 4-5x faster than the Alloy version,
+which copies every chunk through `pread`.
 
-The Alloy version's headroom, in likely order: a word-at-a-time hash
-instead of per-byte FNV (the hot loop also re-checks bounds per byte),
-smaller chunks for load balance on smaller files, and avoiding the
-`pread` copy with an mmap — Alloy user code cannot index an mmap without
-copying (`ffi.Bytes` clones), so that wants a stdlib or FFI change, not a
-rewrite of the parser.
+Optimization note: shrinking chunks from 64 MiB to 8 MiB took the Alloy
+10M time from 330 ms to 147 ms best; the word-at-a-time hash on top was
+within noise (163 ms to 154 ms). Remaining headroom is the per-byte
+bounds-checked scan loops, and avoiding the `pread` copy with an mmap —
+Alloy user code cannot index an mmap without copying (`ffi.Bytes`
+clones), so that wants a stdlib or FFI change, not a parser rewrite.
