@@ -11,10 +11,10 @@ does this repo.
 | `main.alloy` | the solution |
 | `gen/main.alloy` | the data generator |
 | `gen/stations.alloy` | the 413 stations and their mean temperatures |
-| `bench/` | Alloy vs C vs Blood on one seeded dataset, with golden output (see `bench/README.md`) |
+| `bench/` | Alloy vs C vs Blood vs Go on one seeded dataset, with golden output (see `bench/README.md`) |
 
 Both are built with `alloyc` from [anicoll/alloy](https://github.com/anicoll/alloy)
-and clang 18 or later.
+and clang 18 or later. The bench Go entry needs Go 1.21 or later.
 
 ## Generate the data
 
@@ -72,9 +72,10 @@ The reproducible one is `bench/run.sh` on its seeded 10M-row dataset
 
 | Implementation | Best |
 | --- | --- |
-| Alloy (this repo) | 143 ms |
-| C (`bench/c_1brc.c`, from blood) | 35 ms |
-| Blood (`bench/blood_1brc.blood`) | 28 ms |
+| Alloy (this repo) | 75 ms |
+| C (`bench/c_1brc.c`, from blood) | 27 ms |
+| Blood (`bench/blood_1brc.blood`) | 24 ms |
+| Go (`bench/go/main.go`) | 83 ms |
 
 The full 13 GB file does not fit in the page cache left over on this
 machine (about 9 GiB), so 1B timings are partly disk-bound; a
@@ -90,12 +91,15 @@ duplicate station entry at 10M rows, nothing at 1B), so its time is
 scale only. Treat all 1B numbers as cold-cache timings, not pure parse
 speed; the challenge's own protocol uses a RAM disk. The 10M bench
 table above is the honest parse-speed gap on this machine: the mmap
-entries (C and Blood) are roughly 4-5x faster than the Alloy version,
-which copies every chunk through `pread`.
+entries C and Blood finish in about a third of the Alloy time, and the
+Alloy version still copies every chunk through `pread`. The Go entry
+also maps the file, but parses with scalar byte loops and a custom hash
+table; at 83 ms it lands behind Alloy, whose scan is word-at-a-time.
 
 Optimization note: shrinking chunks from 64 MiB to 8 MiB took the Alloy
 10M time from 330 ms to 147 ms best; the word-at-a-time hash on top was
 within noise (163 ms to 154 ms). Remaining headroom is the per-byte
-bounds-checked scan loops, and avoiding the `pread` copy with an mmap —
-Alloy user code cannot index an mmap without copying (`ffi.Bytes`
-clones), so that wants a stdlib or FFI change, not a parser rewrite.
+bounds-checked scan loops, and avoiding the `pread` copy with an mmap.
+That wants a stdlib change: [anicoll/alloy#357](https://github.com/anicoll/alloy/pull/357)
+adds `os.Mmap`, and a trial of this parser on a mapping measured 63 ms
+median interleaved against 76 ms for the `pread` version.
